@@ -1,0 +1,94 @@
+name: build-ipa
+
+# 在免费的 macOS 构建机上编出「未签名 IPA」，供 Sideloadly 自签安装。
+# 工程源码从打包好的 zip 下载，构建日志会提交到 logs/build-log.txt 便于远程排错。
+on:
+  push:
+    paths-ignore:
+      - 'logs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SRC_ZIP: "https://aka.doubaocdn.com/s/B38VVAlBzJ"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 下载工程包
+        run: |
+          curl -fsSL --retry 6 --retry-delay 3 --max-time 600 "$SRC_ZIP" -o /tmp/imkey.zip
+          ls -la /tmp/imkey.zip
+          rm -rf src && mkdir -p src
+          unzip -q /tmp/imkey.zip -d src
+          find src -maxdepth 2 -name project.yml
+
+      - name: 生成工程并编译（无签名）
+        run: |
+          set -o pipefail
+          SRC=$(dirname "$(find src -maxdepth 2 -name project.yml | head -1)")
+          echo "工程目录：$SRC"
+          cd "$SRC"
+          brew install xcodegen > /tmp/brew.log 2>&1 || true
+          xcodegen generate 2>&1 | tee /tmp/xcodegen.log
+          xcodebuild \
+            -project IMKey.xcodeproj \
+            -scheme IMKey \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee /tmp/build.log | tail -40
+          APP="build/Build/Products/Release-iphoneos/IMKey.app"
+          ls -la "$APP"
+          rm -rf "$GITHUB_WORKSPACE/out"
+          mkdir -p "$GITHUB_WORKSPACE/out/Payload"
+          cp -R "$APP" "$GITHUB_WORKSPACE/out/Payload/"
+          cd "$GITHUB_WORKSPACE/out"
+          zip -qry IMKey-unsigned.ipa Payload
+          ls -la IMKey-unsigned.ipa
+
+      - name: 上传构建产物（备用）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: IMKey-unsigned-ipa
+          path: out/IMKey-unsigned.ipa
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 发布 IPA 到 Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: IMKey 未签名 IPA（build ${{ github.run_number }}）
+          files: out/IMKey-unsigned.ipa
+          body: |
+            未签名 IPA，用 Sideloadly / AltStore 以你自己的 Apple ID 签名后即可安装。
+            免费 Apple ID 签名有效期 7 天，到期重新签一次即可。
+
+      - name: 提交构建日志（便于远程排错）
+        if: always()
+        run: |
+          mkdir -p logs
+          {
+            echo "# build ${{ github.run_number }} 结果：${{ job.status }}"; echo
+            echo "## xcodegen"; tail -200 /tmp/xcodegen.log 2>/dev/null; echo
+            echo "## xcodebuild"; tail -800 /tmp/build.log 2>/dev/null;
+          } > logs/build-log.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f logs/build-log.txt
+          git commit -m "chore: build log [skip ci]" || true
+          git pull --rebase --autostash origin main || true
+          git push origin HEAD:main || true
